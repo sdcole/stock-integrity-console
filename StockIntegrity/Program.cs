@@ -6,14 +6,14 @@ using Microsoft.EntityFrameworkCore;
 using Serilog;
 using Serilog.Sinks.PostgreSQL;
 using StockIntegrity.Models;
-using StockIntegrity.Helpers;
 
 namespace StockIntegrity
 {
     internal static class StockIntegrity
     {
         private static IConfigurationBuilder builder = new ConfigurationBuilder()
-                .AddJsonFile("appsettings.json", optional: false);
+                .AddJsonFile("appsettings.json", optional: true) // Local development
+                .AddEnvironmentVariables(); // Overrides the file. Used by Jenkins
 
         private static IConfigurationRoot config = builder.Build();
 
@@ -27,7 +27,7 @@ namespace StockIntegrity
         public static async Task Main(string[] args)
         {
 
-            EncryptSensitiveConfigData();
+            ValidateConfig();
 
 
             Log.Information("App Started");
@@ -45,7 +45,7 @@ namespace StockIntegrity
             // Configure Serilog
             Log.Logger = new LoggerConfiguration()
                 .Enrich.WithProperty("app_name", APP_NAME)
-                .WriteTo.PostgreSQL(EncryptionService.Decrypt(config.GetConnectionString("LoggingConnection")), "logs", columnOptions, needAutoCreateTable: true)
+                .WriteTo.PostgreSQL(config.GetConnectionString("LoggingConnection"), "logs", columnOptions, needAutoCreateTable: true)
                 .CreateLogger();
 
 
@@ -66,6 +66,9 @@ namespace StockIntegrity
                 catch (Exception ex)
                 {
                     Log.Fatal(ex, "Could not retrieve the companies list from the companies table.");
+                    Log.CloseAndFlush();
+                    Environment.ExitCode = 1;
+                    return;
                 }
             }
 
@@ -83,6 +86,7 @@ namespace StockIntegrity
             catch (Exception ex)
             {
                 Log.Fatal(ex, "Unhandled Exception caused the app to crash.");
+                Environment.ExitCode = 1;
             }
 
             Log.CloseAndFlush();
@@ -96,6 +100,8 @@ namespace StockIntegrity
          * It manages only 6 threads at a time to not interfere with api limits.
          * It waits till all have completed before continuing to prevent any leaks.
          * 
+         * Returns the last date scheduled, or the end date when there are none left.
+         * 
          * 
          * 
          * 
@@ -105,7 +111,7 @@ namespace StockIntegrity
         {
             List<Task> runningTasks = new List<Task>();
             DateTime currDate = date;
-            DateTime nextDate = new DateTime();
+            DateTime endDate = DateTime.UtcNow.Date.AddDays(-2);
             // Schedule up to 6 tasks
 
             for (int i = 0; i < 6; i++)
@@ -113,27 +119,35 @@ namespace StockIntegrity
 
 
 
-                nextDate = GetNextValidDate(currDate, DateTime.UtcNow.Date.AddDays(-2));
+                // Declared inside the loop so each task captures its own date
+                DateTime nextDate = GetNextValidDate(currDate, endDate);
                 if (nextDate == DateTime.MinValue)
                     break; // Stop scheduling if no more valid dates
 
                 Console.WriteLine($"Scheduled task for: {nextDate.ToShortDateString()}");
 
-                // Add the task to the list without starting it yet
-                runningTasks.Add(Task.Factory.StartNew(() => {
-                    CheckDateDataIntegrity(nextDate.Date);
-                    // Code to run in parallel
-                }, TaskCreationOptions.LongRunning));
+                // Start the check in parallel. A failed date is logged and does not stop the others.
+                runningTasks.Add(Task.Run(async () => {
+                    try
+                    {
+                        await CheckDateDataIntegrity(nextDate);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "Integrity check failed for date: " + nextDate.ToString("yyyy-MM-dd"));
+                        Environment.ExitCode = 1;
+                    }
+                }));
                 currDate = nextDate;
             }
             
-            // If no tasks were scheduled, exit loop
+            // If no tasks were scheduled, there are no dates left to check
             if (runningTasks.Count == 0)
-                return nextDate;
+                return endDate;
 
             // Wait for all tasks to complete before continuing
             await Task.WhenAll(runningTasks);
-            return nextDate;
+            return currDate;
         }
         static DateTime GetNextValidDate(DateTime date, DateTime today)
         {
@@ -229,7 +243,7 @@ namespace StockIntegrity
                     {
                         // finalize current batch
                         apiReq = apiReq.TrimEnd(',');
-                        CallApiAndLoadDailyData(apiReq);
+                        await CallApiAndLoadDailyData(apiReq);
                         apiReq = baseUrl;
                     }
 
@@ -239,7 +253,7 @@ namespace StockIntegrity
                 if (apiReq != baseUrl)
                 {
                     apiReq = apiReq.TrimEnd(',');
-                    CallApiAndLoadDailyData(apiReq);
+                    await CallApiAndLoadDailyData(apiReq);
                 }
             }
 
@@ -250,22 +264,17 @@ namespace StockIntegrity
 
 
 
-        /***
-         * This function encrypts the app config files upon startup.
+        /**
+         * Stops the app with a clear message if any required setting is missing.
+         * Only the setting names are reported, never the values.
          * 
          **/
-        private static void EncryptSensitiveConfigData()
+        private static void ValidateConfig()
         {
-            var keysToEncrypt = new[] { "ConnectionStrings:LoggingConnection", "ConnectionStrings:AppConnection", "API_KEY", "API_SECRET" };
-            foreach (var key in keysToEncrypt)
-            {
-                string value = config[key];
-                if (!EncryptionService.IsEncrypted(value))
-                {
-                    EncryptionService.UpdateConfigFile(EncryptionService.Encrypt(value), key);
-                }
-            }
-            config.Reload();
+            var requiredKeys = new[] { "APP_NAME", "ConnectionStrings:LoggingConnection", "ConnectionStrings:AppConnection", "API_KEY", "API_SECRET" };
+            var missing = requiredKeys.Where(key => string.IsNullOrWhiteSpace(config[key])).ToList();
+            if (missing.Count > 0)
+                throw new InvalidOperationException("Missing required settings: " + string.Join(", ", missing));
         }
 
         /**
@@ -275,8 +284,8 @@ namespace StockIntegrity
         private static void ConfigureHTTPClient(HttpClient client)
         {
             client.DefaultRequestHeaders.Add("Accept", "application/json");
-            client.DefaultRequestHeaders.Add("APCA-API-KEY-ID", EncryptionService.Decrypt(config["API_KEY"]));
-            client.DefaultRequestHeaders.Add("APCA-API-SECRET-KEY", EncryptionService.Decrypt(config["API_SECRET"]));
+            client.DefaultRequestHeaders.Add("APCA-API-KEY-ID", config["API_KEY"]);
+            client.DefaultRequestHeaders.Add("APCA-API-SECRET-KEY", config["API_SECRET"]);
         }
 
 
@@ -308,6 +317,7 @@ namespace StockIntegrity
 
                             // Send GET request to the URL
                             HttpResponseMessage response = await client.GetAsync(apiGetReq);
+                            response.EnsureSuccessStatusCode();
                             string resp = await response.Content.ReadAsStringAsync();
 
                             BarResponse bars = JsonSerializer.Deserialize<BarResponse>(resp);
@@ -332,6 +342,8 @@ namespace StockIntegrity
                                     }
                                     catch (Exception ex)
                                     {
+                                        Log.Error(ex, "Could not save the daily bars for call: " + apiGetReq);
+                                        Environment.ExitCode = 1;
                                         transaction.Rollback();
                                     }
                                 }
@@ -340,12 +352,16 @@ namespace StockIntegrity
                         catch (Exception ex)
                         {
                             Console.WriteLine($"Error fetching stock data: {ex.Message}");
+                            Log.Error(ex, "Error fetching stock data for call: " + apiGetReq);
+                            Environment.ExitCode = 1;
                         }
                     }
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"Error processing symbol: {ex.Message}");
+                    Log.Error(ex, "Error processing call: " + apiGetReq);
+                    Environment.ExitCode = 1;
                 }
             }
         }
