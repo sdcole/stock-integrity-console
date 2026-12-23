@@ -1,11 +1,14 @@
 // Every branch: build and archive.
-// main only: also run the app, weekly or on demand via RUN_NOW.
+// main: also run the app against the production databases, weekly or on demand via RUN_NOW.
+// develop: also run the app against the development databases, on every build.
 //
 // Jenkins "Secret text" credentials required for the Run stage:
-//   stock-integrity-app-db      ConnectionStrings:AppConnection
-//   stock-integrity-logging-db  ConnectionStrings:LoggingConnection
-//   stock-integrity-api-key     API_KEY
-//   stock-integrity-api-secret  API_SECRET
+//   stock-integrity-app-db          ConnectionStrings:AppConnection (main)
+//   stock-integrity-logging-db      ConnectionStrings:LoggingConnection (main)
+//   stock-integrity-dev-app-db      ConnectionStrings:AppConnection (develop)
+//   stock-integrity-dev-logging-db  ConnectionStrings:LoggingConnection (develop)
+//   stock-integrity-api-key         API_KEY (both)
+//   stock-integrity-api-secret      API_SECRET (both)
 pipeline {
     // Must match the label on the dotnet agent, which needs the .NET 10 SDK.
     agent { label 'dotnet' }
@@ -22,7 +25,7 @@ pipeline {
 
     parameters {
         booleanParam(name: 'RUN_NOW', defaultValue: false,
-            description: 'Run the integrity check after building (main only)')
+            description: 'Run the integrity check after building (main only, develop always runs)')
     }
 
     environment {
@@ -44,10 +47,15 @@ pipeline {
 
         stage('Run') {
             when {
-                branch 'main'
                 anyOf {
-                    triggeredBy 'TimerTrigger'
-                    expression { params.RUN_NOW == true }
+                    branch 'develop'
+                    allOf {
+                        branch 'main'
+                        anyOf {
+                            triggeredBy 'TimerTrigger'
+                            expression { params.RUN_NOW == true }
+                        }
+                    }
                 }
             }
             options {
@@ -55,13 +63,15 @@ pipeline {
             }
             environment {
                 APP_NAME = 'StockDataIntegrityLoader'
+                // Only main gets the production databases.
+                DB_CREDENTIAL_PREFIX = "${env.BRANCH_NAME == 'main' ? 'stock-integrity' : 'stock-integrity-dev'}"
             }
             steps {
                 // The app reads these as environment variables. "__" means nesting,
                 // so ConnectionStrings__AppConnection is ConnectionStrings:AppConnection.
                 withCredentials([
-                    string(credentialsId: 'stock-integrity-app-db', variable: 'ConnectionStrings__AppConnection'),
-                    string(credentialsId: 'stock-integrity-logging-db', variable: 'ConnectionStrings__LoggingConnection'),
+                    string(credentialsId: "${env.DB_CREDENTIAL_PREFIX}-app-db", variable: 'ConnectionStrings__AppConnection'),
+                    string(credentialsId: "${env.DB_CREDENTIAL_PREFIX}-logging-db", variable: 'ConnectionStrings__LoggingConnection'),
                     string(credentialsId: 'stock-integrity-api-key', variable: 'API_KEY'),
                     string(credentialsId: 'stock-integrity-api-secret', variable: 'API_SECRET')
                 ]) {
